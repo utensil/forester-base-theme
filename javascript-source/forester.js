@@ -36,11 +36,39 @@ function isIgnored(element, root) {
  return false
 }
 
-// Elements that directly hold a formula. auto-render parses text node by text
-// node (joining runs of adjacent text nodes first), so handing it these
-// elements renders exactly the same formulas as one call on the whole document.
+// Return the nearest closed <details> ancestor hiding `element` (exempting the
+// <summary> heading of a closed <details>, which remains visible), or null if
+// `element` is not hidden by any closed <details>.
+function nearestClosedDetails(element, root) {
+ if (!element) {
+  return null
+ }
+ if (element.nodeName.toLowerCase() === 'details' && !element.open) {
+  return element
+ }
+ for (let elt = element; elt && elt !== root; elt = elt.parentElement) {
+  const parent = elt.parentElement
+  if (
+   parent &&
+   parent.nodeName.toLowerCase() === 'details' &&
+   !parent.open &&
+   elt.nodeName.toLowerCase() !== 'summary'
+  ) {
+   return parent
+  }
+ }
+ return null
+}
+
+// Collect elements that directly hold a formula without pulling in structural
+// containers. In Forester's XSL, display math `\[...\]` can be emitted as a
+// bare text node directly inside `<details>` or `<section>`. Handing such a
+// container to `autoRenderMath` would recursively typeset the entire chapter
+// synchronously and defeat viewport-only deferral. Wrap any direct math text
+// run inside an element that has element children (or is a `<details>` /
+// `<section>`) in a lightweight `<span>` so every holder is a leaf text run.
 function mathHolders(root) {
- const holders = new Set()
+ const runs = []
  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
  while (walker.nextNode()) {
   const node = walker.currentNode
@@ -48,38 +76,60 @@ function mathHolders(root) {
    continue // the head of this run of text nodes already looked at all of it
   }
 
+  const nodes = [node]
   let text = node.nodeValue || ''
   let sibling = node.nextSibling
   while (sibling && sibling.nodeType === Node.TEXT_NODE) {
+   nodes.push(sibling)
    text += sibling.nodeValue || ''
    sibling = sibling.nextSibling
   }
 
-  if (!containsMath(text) || !node.parentElement || isIgnored(node.parentElement, root)) {
+  const parent = node.parentElement
+  if (!containsMath(text) || !parent || isIgnored(parent, root)) {
    continue
   }
 
-  holders.add(node.parentElement)
+  runs.push({ parent, nodes })
+ }
+
+ const holders = new Set()
+ for (const { parent, nodes } of runs) {
+  const tag = parent.nodeName.toLowerCase()
+  const needsWrapper =
+   parent.childElementCount > 0 || tag === 'details' || tag === 'section'
+  if (!needsWrapper) {
+   holders.add(parent)
+   continue
+  }
+  const span = document.createElement('span')
+  parent.insertBefore(span, nodes[0])
+  for (const textNode of nodes) {
+   span.appendChild(textNode)
+  }
+  holders.add(span)
  }
  return [...holders]
 }
 
-// Typesetting used to happen inside the `load` handler, so the browser could
-// neither paint nor handle input until it finished, and the DOM it produced was
-// only laid out afterwards. Render the same formulas in idle slices instead, so
-// the page becomes usable immediately and formulas fill in as it is read.
-function renderMathInIdleSlices(root, options) {
+// Render math lazily on demand: only holders currently intersecting the
+// viewport margin (and outside closed <details> bodies) are typeset, in
+// time-bounded idle slices. Scrolled-past holders are dropped from the queue
+// before typesetting so fast scrolling never stalls on off-screen chapters.
+function renderMathOnDemand(root, options) {
  const schedule = window.requestIdleCallback
   ? fn => window.requestIdleCallback(fn, { timeout: 1000 })
   : fn => setTimeout(() => fn({ didTimeout: false, timeRemaining: () => 8 }), 16)
 
  const holders = mathHolders(root)
  const pending = new Set(holders)
- const visible = []
- const queued = new Set()
+ const observed = new Set()
+ const intersecting = new Set()
+ const blockedByDetails = new Map()
  let next = 0
  let failures = 0
  let scheduled = false
+ let finished = false
  let observer = null
 
  const render = holder => {
@@ -92,38 +142,106 @@ function renderMathInIdleSlices(root, options) {
   }
  }
 
- // Typeset what the reader can see first, so a page never shows raw TeX where
- // someone is actually looking — after a jump into the middle of a long page in
- // particular. Everything else still fills in from document order.
- const nextHolder = () => {
-  while (visible.length > 0) {
-   const holder = visible.shift()
-   if (pending.delete(holder)) {
-    queued.delete(holder)
-    return holder
+ const trackHolder = holder => {
+  if (!observer || !pending.has(holder) || observed.has(holder)) {
+   return
+  }
+  const blocker = nearestClosedDetails(holder, root)
+  if (blocker) {
+   let list = blockedByDetails.get(blocker)
+   if (!list) {
+    list = []
+    blockedByDetails.set(blocker, list)
    }
+   list.push(holder)
+   return
+  }
+  observed.add(holder)
+  observer.observe(holder)
+ }
+
+ const onDetailsToggle = evt => {
+  const target = evt.target
+  if (!target || target.nodeName.toLowerCase() !== 'details' || !target.open) {
+   return
+  }
+  const blocked = blockedByDetails.get(target)
+  if (!blocked) {
+   return
+  }
+  blockedByDetails.delete(target)
+  for (const holder of blocked) {
+   trackHolder(holder)
+  }
+ }
+
+ const onBeforePrint = () => {
+  for (const holder of [...pending]) {
+   if (nearestClosedDetails(holder, root)) {
+    continue
+   }
+   pending.delete(holder)
+   intersecting.delete(holder)
+   if (observer && observed.delete(holder)) {
+    observer.unobserve(holder)
+   }
+   render(holder)
+  }
+  if (pending.size === 0) {
+   finish()
+  }
+ }
+
+ const finish = () => {
+  finished = true
+  if (observer) {
+   observer.disconnect()
+   observer = null
+  }
+  observed.clear()
+  intersecting.clear()
+  blockedByDetails.clear()
+  next = holders.length
+  root.removeEventListener('toggle', onDetailsToggle, true)
+  window.removeEventListener('beforeprint', onBeforePrint)
+ }
+
+ // When IntersectionObserver is available, drain only holders currently
+ // intersecting the viewport margin; never eagerly typeset off-screen chapters.
+ const nextHolder = () => {
+  while (intersecting.size > 0) {
+   const holder = intersecting.values().next().value
+   intersecting.delete(holder)
+   if (!pending.has(holder)) {
+    continue
+   }
+   const blocker = nearestClosedDetails(holder, root)
+   if (blocker) {
+    if (observer && observed.delete(holder)) {
+     observer.unobserve(holder)
+    }
+    trackHolder(holder)
+    continue
+   }
+   pending.delete(holder)
+   return holder
+  }
+  if (observer) {
+   return null
   }
   while (next < holders.length) {
    const holder = holders[next++]
    if (pending.delete(holder)) {
-    queued.delete(holder)
     return holder
    }
   }
   return null
  }
 
- const finish = () => {
-  if (observer) {
-   observer.disconnect()
-   observer = null
-  }
- }
-
  // one idle callback in flight at a time, so an observer delivery and the tail
  // of a slice cannot queue two of them
  const scheduleStep = () => {
-  if (scheduled) {
+  if (scheduled || finished) {
    return
   }
   scheduled = true
@@ -134,6 +252,9 @@ function renderMathInIdleSlices(root, options) {
  }
 
  const step = deadline => {
+  if (finished) {
+   return
+  }
   // bound the slice by wall-clock time, not by `didTimeout`: once the timeout
   // fires Chrome reports no remaining idle time, and trusting that flag would
   // let this loop run the whole queue as one long task — the freeze this is
@@ -145,17 +266,19 @@ function renderMathInIdleSlices(root, options) {
    if (!holder) {
     break
    }
-   if (observer) {
+   if (observer && observed.delete(holder)) {
     observer.unobserve(holder)
    }
    render(holder)
   }
 
-  if (pending.size === 0 && visible.length === 0) {
+  if (pending.size === 0 && intersecting.size === 0) {
    finish()
    return
   }
-  scheduleStep()
+  if (intersecting.size > 0 || !observer) {
+   scheduleStep()
+  }
  }
 
  if (pending.size === 0) {
@@ -176,34 +299,44 @@ function renderMathInIdleSlices(root, options) {
   return
  }
 
+ window.addEventListener('beforeprint', onBeforePrint)
+
  if ('IntersectionObserver' in window) {
   observer = new IntersectionObserver(
    entries => {
+    let added = false
     for (const entry of entries) {
-     if (!entry.isIntersecting || !pending.has(entry.target) || queued.has(entry.target)) {
+     if (!pending.has(entry.target)) {
       continue
      }
-     queued.add(entry.target)
-     visible.push(entry.target)
+     if (entry.isIntersecting) {
+      intersecting.add(entry.target)
+      added = true
+     } else {
+      intersecting.delete(entry.target)
+     }
     }
-    scheduleStep()
+    if (added) {
+     scheduleStep()
+    }
    },
-   { rootMargin: '100% 0px 100% 0px' },
+   { rootMargin: '80% 0px 80% 0px' },
   )
   for (const holder of pending) {
-   observer.observe(holder)
+   trackHolder(holder)
   }
+  root.addEventListener('toggle', onDetailsToggle, true)
+ } else {
+  scheduleStep()
  }
-
- scheduleStep()
 }
 
 window.addEventListener("load", (event) => {
- renderMathInIdleSlices(document.body, mathOptions)
+ renderMathOnDemand(document.body, mathOptions)
 
  const openAllDetailsAbove = elt => {
   while (elt != null) {
-   if (elt.nodeName == 'DETAILS') {
+   if (elt.nodeName.toLowerCase() === 'details') {
     elt.open = true
    }
 
@@ -281,5 +414,3 @@ window.addEventListener("load", (event) => {
    ninja.data = items
   }); 
 });
-
-
